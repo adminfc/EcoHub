@@ -141,11 +141,6 @@ func (s *CollectService) updateFilmSource(source model.FilmSource, collector *[]
 				syslog.Errorf("[Collect] 自动降级旧主站失败: %v", err)
 				return errors.New("主站自动降级失败，请重试")
 			}
-			// 附属站升级为主站：硬物理删除该站点在附属播放列表中的历史残留，避免自挂接重复及软删除墓碑唯一键冲突
-			if err := tx.Unscoped().Where("source_id = ?", source.Id).Delete(&model.SlaveMoviePlaylist{}).Error; err != nil {
-				syslog.Errorf("[Collect] 清理历史附属播放列表失败: %v", err)
-				return errors.New("清理历史附属播放列表失败，请重试")
-			}
 			if err := repository.DeleteFailureRecordsByOriginIdTx(tx, source.Id); err != nil {
 				syslog.Errorf("[Collect] 清理关联失败记录失败: %v", err)
 				return errors.New("清理关联失败记录失败，请重试")
@@ -164,6 +159,11 @@ func (s *CollectService) updateFilmSource(source model.FilmSource, collector *[]
 	})
 	if err != nil {
 		return err
+	}
+	if masterLookup {
+		// 附属站升级为主站：后台分批硬删除该站点作为附属站时的播放列表，避免自挂接重复及唯一键冲突。
+		// 该站常有十几万行，放在上面的事务中会超过 MySQL readTimeout 导致整次切换回滚。
+		repository.PurgeOwnSlavePlaylistsAsync(source.Id)
 	}
 
 	if masterLookup || masterUriChanged || masterFormatChanged {
@@ -318,9 +318,6 @@ func (s *CollectService) SaveFilmSource(source model.FilmSource) error {
 			if err := repository.DemoteExistingMasterTx(tx); err != nil {
 				return err
 			}
-			if err := tx.Unscoped().Where("source_id = ?", source.Id).Delete(&model.SlaveMoviePlaylist{}).Error; err != nil {
-				return err
-			}
 			if err := repository.DeleteFailureRecordsByOriginIdTx(tx, source.Id); err != nil {
 				return err
 			}
@@ -328,6 +325,8 @@ func (s *CollectService) SaveFilmSource(source model.FilmSource) error {
 		}); err != nil {
 			return err
 		}
+		// 同一地址曾作为附属站采集过时会留下播放列表，后台分批清理
+		repository.PurgeOwnSlavePlaylistsAsync(source.Id)
 		if err := filmrepo.ClearMasterDataBySourceIDsFast(affectedSourceIDs...); err != nil {
 			syslog.Errorf("[Collect] 新主站接管前数据清理失败: %v", err)
 			return errors.New("主站切换数据清理失败，请重试")
