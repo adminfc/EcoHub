@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -101,12 +102,16 @@ func (i *IndexService) GetFilmDetail(id int) (model.MovieDetailVo, error) {
 			return model.MovieDetailVo{}, nil
 		}
 		detailStartedAt := time.Now()
-		movieDetail, localUpdateTime := filmsnapshot.GetMovieDetailBySnapshot(*snapshot)
+		movieDetail, localUpdateTime, detailErr := filmsnapshot.LoadMovieDetailBySnapshot(*snapshot)
 		logSlowIndexServiceStep("GetFilmDetail.detail", detailStartedAt, "id", id)
-		if movieDetail == nil {
-			filmsnapshot.DeleteActiveSnapshotsByMids(snapshot.Mid)
-			storeFilmPlayInfoCache(cacheKey, "{}", 60*time.Second, playGen)
-			return model.MovieDetailVo{}, nil
+		if detailErr != nil {
+			if errors.Is(detailErr, filmsnapshot.ErrMovieDetailMissing) {
+				// 只有详情确实不存在时才下架孤儿快照；数据库超时等临时错误绝不在读路径上删数据
+				filmsnapshot.DeleteActiveSnapshotsByMids(snapshot.Mid)
+				storeFilmPlayInfoCache(cacheKey, "{}", 60*time.Second, playGen)
+				return model.MovieDetailVo{}, nil
+			}
+			return model.MovieDetailVo{}, detailErr
 		}
 		res := model.MovieDetailVo{
 			MovieDetail:     *movieDetail,
@@ -114,7 +119,8 @@ func (i *IndexService) GetFilmDetail(id int) (model.MovieDetailVo, error) {
 			UpdateReason:    resolveUpdateReason(snapshot.UpdateReason, *snapshot, *movieDetail),
 		}
 		multipleStartedAt := time.Now()
-		res.List = multipleSource(snapshot, movieDetail)
+		var sourcesDegraded bool
+		res.List, sourcesDegraded = multipleSource(snapshot, movieDetail)
 		logSlowIndexServiceStep("GetFilmDetail.multipleSource", multipleStartedAt, "id", id)
 		logSlowIndexServiceStep("GetFilmDetail.total", startedAt, "id", id)
 
@@ -128,8 +134,12 @@ func (i *IndexService) GetFilmDetail(id int) (model.MovieDetailVo, error) {
 		}
 
 		if raw, err := json.Marshal(res); err == nil {
-			jitter := time.Duration(rand.Intn(1800)) * time.Second
-			storeFilmPlayInfoCache(cacheKey, string(raw), 12*time.Hour+jitter, playGen)
+			ttl := 12*time.Hour + time.Duration(rand.Intn(1800))*time.Second
+			if sourcesDegraded {
+				// 附属线路查询临时失败：结果不完整，只短暂缓存，避免半天内都看不到其它线路
+				ttl = 60 * time.Second
+			}
+			storeFilmPlayInfoCache(cacheKey, string(raw), ttl, playGen)
 		}
 		return res, nil
 	})
@@ -168,11 +178,14 @@ func (i *IndexService) GetFilmDetailOnly(id int) (model.MovieDetail, error) {
 		return model.MovieDetail{}, nil
 	}
 	detailStartedAt := time.Now()
-	movieDetail, _ := filmsnapshot.GetMovieDetailBySnapshot(*snapshot)
+	movieDetail, _, detailErr := filmsnapshot.LoadMovieDetailBySnapshot(*snapshot)
 	logSlowIndexServiceStep("GetFilmDetailOnly.detail", detailStartedAt, "id", id)
-	if movieDetail == nil {
-		filmsnapshot.DeleteActiveSnapshotsByMids(snapshot.Mid)
-		return model.MovieDetail{}, nil
+	if detailErr != nil {
+		if errors.Is(detailErr, filmsnapshot.ErrMovieDetailMissing) {
+			filmsnapshot.DeleteActiveSnapshotsByMids(snapshot.Mid)
+			return model.MovieDetail{}, nil
+		}
+		return model.MovieDetail{}, detailErr
 	}
 	logSlowIndexServiceStep("GetFilmDetailOnly.total", startedAt, "id", id)
 	return *movieDetail, nil
@@ -228,7 +241,10 @@ func (i *IndexService) RelateMovie(mid int64, page *dto.Page) []model.MovieBasic
 			}
 			return []model.MovieBasicInfo{}, nil
 		}
-		if !filmsnapshot.HasMovieDetail(snapshot.Mid) {
+		if exists, existsErr := filmsnapshot.CheckMovieDetailExists(snapshot.Mid); existsErr != nil {
+			// 查询失败时不缓存、不删除，直接返回空的相关推荐
+			return []model.MovieBasicInfo{}, nil
+		} else if !exists {
 			filmsnapshot.DeleteActiveSnapshotsByMids(snapshot.Mid)
 			if db.Rdb != nil {
 				_ = db.Rdb.Set(db.Cxt, cacheKey, "[]", 60*time.Second).Err()
@@ -271,20 +287,24 @@ func (i *IndexService) RelateMovie(mid int64, page *dto.Page) []model.MovieBasic
 	return res
 }
 
-func multipleSource(snapshot *model.FilmListSnapshot, detail *model.MovieDetail) []model.PlayLinkVo {
+// multipleSource 聚合主站与附属站播放线路；degraded 为 true 表示附属线路查询失败、结果不完整
+func multipleSource(snapshot *model.FilmListSnapshot, detail *model.MovieDetail) (playList []model.PlayLinkVo, degraded bool) {
 	startedAt := time.Now()
 	primaryStartedAt := time.Now()
-	playList := buildPrimaryPlaySources(snapshot, detail)
+	playList = buildPrimaryPlaySources(snapshot, detail)
 	logSlowIndexServiceStep("multipleSource.primary", primaryStartedAt, "id", snapshot.Mid)
 	keysStartedAt := time.Now()
 	names := filmshared.LoadMovieMatchKeysBySnapshot(snapshot, detail)
 	logSlowIndexServiceStep("multipleSource.matchKeys", keysStartedAt, "id", snapshot.Mid)
 	if len(names) == 0 {
-		return playList
+		return playList, false
 	}
 
 	sourcesStartedAt := time.Now()
-	slaveSources := repository.GetCollectSourceListByGrade(model.SlaveCollect)
+	slaveSources, sourcesErr := repository.LoadCollectSourceListByGrade(model.SlaveCollect)
+	if sourcesErr != nil {
+		return playList, true
+	}
 	logSlowIndexServiceStep("multipleSource.sources", sourcesStartedAt, "id", snapshot.Mid)
 	querySources := make([]model.FilmSource, 0, len(slaveSources))
 	seenSourceIDs := make(map[string]struct{}, len(playList))
@@ -310,7 +330,10 @@ func multipleSource(snapshot *model.FilmListSnapshot, detail *model.MovieDetail)
 	}
 
 	groupsStartedAt := time.Now()
-	groupsBySource := filmplaylist.GetMultiplePlayGroupsBySourcesAndKeys(querySources, names)
+	groupsBySource, groupsErr := filmplaylist.LoadMultiplePlayGroupsBySourcesAndKeys(querySources, names)
+	if groupsErr != nil {
+		degraded = true
+	}
 	logSlowIndexServiceStep("multipleSource.playlists", groupsStartedAt, "id", snapshot.Mid, "sources", len(querySources), "keys", len(names))
 	for _, source := range querySources {
 		groups := groupsBySource[source.Id]
@@ -330,7 +353,7 @@ func multipleSource(snapshot *model.FilmListSnapshot, detail *model.MovieDetail)
 	}
 
 	logSlowIndexServiceStep("multipleSource.total", startedAt, "id", snapshot.Mid, "sources", len(querySources), "keys", len(names))
-	return playList
+	return playList, degraded
 }
 
 func buildPrimaryPlaySources(snapshot *model.FilmListSnapshot, detail *model.MovieDetail) []model.PlayLinkVo {
@@ -409,4 +432,3 @@ func resolvePrimarySourceName(playFrom []string, index int) string {
 func resolveUpdateReason(reason string, snapshot model.FilmListSnapshot, detail model.MovieDetail) string {
 	return strings.TrimSpace(reason)
 }
-

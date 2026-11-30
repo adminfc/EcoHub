@@ -187,6 +187,10 @@ func (h *ProvideHandler) HandleProvide(c *gin.Context) {
 				"filters":   filters,
 			})
 		} else {
+			// 详情列表每页最多只能取回 MaxProvideVodDetailBatch 部影片，limit 超过时会漏片
+			if limit > service.MaxProvideVodDetailBatch {
+				limit = service.MaxProvideVodDetailBatch
+			}
 			page, pagecount, total, vodListSimple, err := service.ProvideSvc.GetVodList(t, cid, pg, wd, h_param, year, area, lang, plot, sort, limit)
 			if err != nil {
 				c.JSON(200, gin.H{"code": 0, "msg": err.Error()})
@@ -404,4 +408,3 @@ func (h *ProvideHandler) HandleProvideApp(c *gin.Context) {
 		},
 	})
 }
-

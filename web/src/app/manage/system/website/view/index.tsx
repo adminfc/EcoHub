@@ -80,8 +80,8 @@ function SiteConfigBody({ embedded = false }: SiteConfigPageViewProps) {
       default:
         return (
           <div className={styles.tabPaneScrollable}>
-            <BasicConfigCard canWrite={canWrite} />
-            <AccessConfigCard canWrite={canWrite} />
+            <BasicConfigCard canWrite={canWrite && isAdmin} />
+            <AccessConfigCard canWrite={canWrite && isAdmin} />
           </div>
         );
     }

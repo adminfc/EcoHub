@@ -1,12 +1,14 @@
 package repository
 
 import (
+	"crypto/subtle"
 	"log"
 	"server/internal/config"
 	"server/internal/infra/db"
 	"server/internal/model"
 	"server/internal/model/dto"
 	"server/internal/utils"
+	"strings"
 
 	"gorm.io/gorm"
 )
@@ -116,4 +118,22 @@ func AddUser(u *model.User) error {
 // DeleteUser 删除用户
 func DeleteUser(id uint) error {
 	return db.Mdb.Delete(&model.User{}, id).Error
+}
+
+// IsActiveUserToken 校验登录 token：签名有效、未过期，且与 Redis 中该用户当前的 token 一致。
+// 退出登录、被禁用/删除或在其它设备登录后，旧 token 立即失效。
+func IsActiveUserToken(token string) (*utils.UserClaims, bool) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil, false
+	}
+	uc, err := utils.ParseToken(token)
+	if err != nil || uc == nil || uc.ID == "" {
+		return nil, false
+	}
+	current := GetUserTokenById(uc.UserID)
+	if current == "" || subtle.ConstantTimeCompare([]byte(current), []byte(token)) != 1 {
+		return nil, false
+	}
+	return uc, true
 }

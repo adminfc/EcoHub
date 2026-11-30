@@ -3,7 +3,7 @@
 # ==========================================
 # 1. 编译 Go 后端服务 (server)
 # ==========================================
-FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS server-builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS server-builder
 
 ENV GO111MODULE=on \
     CGO_ENABLED=0 \
@@ -78,7 +78,15 @@ COPY --from=web-builder /app/.next/static /app/web/.next/static
 
 # Supervisord 进程配置
 COPY supervisord.conf /etc/supervisord.conf
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+
+# Go 服务与 Next.js 以非 root 用户（基础镜像自带的 node，uid 1000）运行；
+# supervisord 仍以 root 启动以便切换用户、修正挂载目录权限。uid 1000 通常就是宿主机第一个普通用户，挂载目录无需改属主
+RUN mkdir -p /app/static/upload /app/server/logs /app/web/.next/cache && \
+    chown -R node:node /app/static /app/server /app/web/.next && \
+    chmod +x /usr/local/bin/docker-entrypoint.sh
 
 EXPOSE 3000 8080
 
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["/usr/bin/supervisord", "-c", "/etc/supervisord.conf"]

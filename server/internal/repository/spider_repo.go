@@ -58,15 +58,21 @@ func ReplaceCollectSources(list []model.FilmSource) error {
 
 // GetCollectSourceListByGrade 返回指定类型的采集 Api 信息 Master | Slave
 func GetCollectSourceListByGrade(grade model.SourceGrade) []model.FilmSource {
+	list, _ := LoadCollectSourceListByGrade(grade)
+	return list
+}
+
+// LoadCollectSourceListByGrade 按等级查询采集站，查询失败时返回错误
+func LoadCollectSourceListByGrade(grade model.SourceGrade) ([]model.FilmSource, error) {
 	var list []model.FilmSource
 	if err := db.Mdb.Where("grade = ?", grade).Order("created_at ASC, id ASC").Find(&list).Error; err != nil {
 		log.Println("GetCollectSourceListByGrade Error:", err)
-		return nil
+		return nil, err
 	}
 	for i := range list {
 		normalizeCollectCd(&list[i])
 	}
-	return list
+	return list, nil
 }
 
 // PickMasterSourceForCategory 选取用于分类树同步的主站。
@@ -184,32 +190,32 @@ func FindCollectSourceById(id string) *model.FilmSource {
 	return &fs
 }
 
-// DelCollectResource 通过 Id 删除对应的采集站点信息及其附属采集数据
+// DelCollectResource 通过 Id 删除对应的采集站点信息及其附属采集数据。
+// 附属播放列表与海报单站常有十几万行，放在事务里会超过 MySQL readTimeout 导致删除整体回滚，
+// 因此事务只删除采集站本身等小数据，事务提交后再由后台分批清理大表。
 func DelCollectResource(id string) error {
-	return db.Mdb.Transaction(func(tx *gorm.DB) error {
+	err := db.Mdb.Transaction(func(tx *gorm.DB) error {
 		// 1. 删除关联的定时任务关系
 		if err := tx.Where("source_id = ?", id).Delete(&model.CronSourceRel{}).Error; err != nil {
 			return err
 		}
-		// 2. 删除附属站播放列表
-		if err := tx.Where("source_id = ?", id).Unscoped().Delete(&model.SlaveMoviePlaylist{}).Error; err != nil {
-			return err
-		}
-		// 3. 删除附属站海报图源数据
-		if err := tx.Where("source_id = ?", id).Unscoped().Delete(&model.MoviePoster{}).Error; err != nil {
-			return err
-		}
-		// 4. 删除采集失败记录
+		// 2. 删除采集失败记录
 		if err := DeleteFailureRecordsByOriginIdTx(tx, id); err != nil {
 			return err
 		}
-		// 5. 删除采集站本身
+		// 3. 删除采集站本身
 		if err := tx.Where("id = ?", id).Delete(&model.FilmSource{}).Error; err != nil {
 			return err
 		}
-		// 6. 若删除的站点是当前海报源，自动兜底将主站恢复为海报源
+		// 4. 若删除的站点是当前海报源，自动兜底将主站恢复为海报源
 		return EnsureDefaultPosterSourceTx(tx)
 	})
+	if err != nil {
+		return err
+	}
+	// 5. 后台分批清理该站的附属播放列表与海报图源数据（详情页只查询现存采集站的数据，残留行不会展示）
+	PurgeDeletedSourceDataAsync(id)
+	return nil
 }
 
 // AddCollectSource 添加采集站信息

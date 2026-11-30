@@ -406,7 +406,7 @@ export default function UsersPageView({ embedded = false }: UsersPageViewProps) 
                 type="primary"
                 icon={<PlusOutlined />}
                 onClick={handleAdd}
-                disabled={!currentUser?.canWrite}
+                disabled={!currentUser?.canWrite || !currentUser?.isAdmin}
               >
                 新增账号
               </Button>

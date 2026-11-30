@@ -3,11 +3,13 @@ services:
     container_name: Eco-mysql
     image: mysql:8.4
     restart: always
+    # InnoDB 缓冲池：默认 128MB 对百万级附属播放列表偏小，按内存调大（如 2G）可明显减少读盘
+    command: ["--innodb-buffer-pool-size=${MYSQL_INNODB_BUFFER_POOL_SIZE:-1G}"]
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-ecohub}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 中设置 MYSQL_ROOT_PASSWORD}
       MYSQL_DATABASE: ${MYSQL_DBNAME:-eco}
       MYSQL_USER: ${MYSQL_USER:-eco}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-ecohub}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请在 .env 中设置 MYSQL_PASSWORD}
     volumes:
       - eco-mysql-data:/var/lib/mysql
     # 仅本机映射，方便宿主机 go run 本地开发；全容器部署仍走 Eco-network 服务名
@@ -31,8 +33,8 @@ services:
     image: redis:7.4-alpine
     restart: always
     environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-ecohub}
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-ecohub}"]
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?请在 .env 中设置 REDIS_PASSWORD}
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?请在 .env 中设置 REDIS_PASSWORD}"]
     volumes:
       - eco-redis-data:/data
     # 仅本机映射，方便宿主机 go run 本地开发；全容器部署仍走 Eco-network 服务名
@@ -72,15 +74,15 @@ services:
       dockerfile: Dockerfile
     restart: always
     environment:
-      JWT_SECRET: ${JWT_SECRET:-ecohub_2026!local@dev_secret$$001}
+      JWT_SECRET: ${JWT_SECRET:?请在 .env 中设置 JWT_SECRET（至少 16 位随机字符串）}
       MYSQL_HOST: ${MYSQL_HOST:-mysql}
       MYSQL_PORT: ${MYSQL_PORT:-3306}
       MYSQL_USER: ${MYSQL_USER:-eco}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-ecohub}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请在 .env 中设置 MYSQL_PASSWORD}
       MYSQL_DBNAME: ${MYSQL_DBNAME:-eco}
       REDIS_HOST: ${REDIS_HOST:-redis}
       REDIS_PORT: ${REDIS_PORT:-6379}
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-ecohub}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?请在 .env 中设置 REDIS_PASSWORD}
       REDIS_DB: ${REDIS_DB:-0}
       # Telegram 专用代理（可选；通用代理 HTTPS_PROXY 等供采集等网络请求使用）
       TG_PROXY: ${TG_PROXY:-}

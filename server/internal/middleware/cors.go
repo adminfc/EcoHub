@@ -13,6 +13,8 @@ import (
 // Cors 开启跨域请求。带凭证时仅回显与当前请求 Host 一致的 Origin，避免任意源反射。
 func Cors() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// 接口响应禁止浏览器嗅探内容类型
+		c.Header("X-Content-Type-Options", "nosniff")
 		method := c.Request.Method
 		origin := c.Request.Header.Get("Origin")
 		if origin != "" && isAllowedCORSOrigin(c, origin) {

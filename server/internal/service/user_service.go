@@ -1,6 +1,7 @@
 package service
 
 import (
+	"crypto/subtle"
 	"errors"
 	"server/internal/config"
 	"server/internal/model"
@@ -14,16 +15,18 @@ type UserService struct{}
 var UserSvc = new(UserService)
 
 // UserLogin 用户登录
+// ErrLoginFailed 用户名或密码错误（不区分账号是否存在）
+var ErrLoginFailed = errors.New("用户名或密码错误")
+
 func (s *UserService) UserLogin(account, password string) (token string, err error) {
 	// 根据 username 或 email 查询用户信息
 	var u *model.User = repository.GetUserByNameOrEmail(account)
-	// 用户信息不存在则返回提示信息
+	// 账号不存在与密码错误使用同一提示，避免被用来探测有效用户名
 	if u == nil {
-		return "", errors.New("用户信息不存在!!!")
+		return "", ErrLoginFailed
 	}
-	// 校验用户信息, 执行账号密码校验逻辑
-	if utils.PasswordEncrypt(password, u.Salt) != u.Password {
-		return "", errors.New("用户名或密码错误")
+	if subtle.ConstantTimeCompare([]byte(utils.PasswordEncrypt(password, u.Salt)), []byte(u.Password)) != 1 {
+		return "", ErrLoginFailed
 	}
 	if u.Status != 0 {
 		return "", errors.New("账号已被禁用")

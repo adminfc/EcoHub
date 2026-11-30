@@ -90,37 +90,60 @@ func GetSnapshotsByMidsOrdered(version string, mids []int64) []model.FilmListSna
 	return out
 }
 
+// ErrMovieDetailMissing 影片详情记录确实不存在（区别于数据库超时等临时错误）
+var ErrMovieDetailMissing = errors.New("movie detail missing")
+
+// GetMovieDetailBySnapshot 读取快照对应的影片详情；任何错误都返回 nil（兼容旧调用方）
 func GetMovieDetailBySnapshot(snapshot model.FilmListSnapshot) (*model.MovieDetail, int64) {
+	detail, stamp, _ := LoadMovieDetailBySnapshot(snapshot)
+	return detail, stamp
+}
+
+// LoadMovieDetailBySnapshot 读取快照对应的影片详情。
+// 仅当详情记录确实不存在时返回 ErrMovieDetailMissing；数据库超时、内容损坏等返回其它错误，
+// 调用方不得据此删除数据。
+func LoadMovieDetailBySnapshot(snapshot model.FilmListSnapshot) (*model.MovieDetail, int64, error) {
 	if snapshot.Mid <= 0 {
-		return nil, 0
+		return nil, 0, ErrMovieDetailMissing
 	}
 	var movieDetailInfo model.MovieDetailInfo
 	if err := db.Mdb.Where("mid = ?", snapshot.Mid).First(&movieDetailInfo).Error; err != nil {
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			log.Printf("GetMovieDetailBySnapshot Error: %v", err)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, 0, ErrMovieDetailMissing
 		}
-		return nil, 0
+		log.Printf("GetMovieDetailBySnapshot Error: %v", err)
+		return nil, 0, err
 	}
 	var detail model.MovieDetail
 	if err := json.Unmarshal([]byte(movieDetailInfo.Content), &detail); err != nil {
-		log.Printf("Unmarshal Snapshot MovieDetail Error: %v", err)
-		return nil, 0
+		log.Printf("Unmarshal Snapshot MovieDetail Error: mid=%d %v", snapshot.Mid, err)
+		return nil, 0, err
 	}
 	shared.ApplyFilmListSnapshot(&detail, snapshot)
 	normalizeMovieDetailLists(&detail)
-	return &detail, snapshot.UpdateStamp
+	return &detail, snapshot.UpdateStamp, nil
 }
 
+// HasMovieDetail 判断影片详情是否存在；查询失败时返回 true（宁可多展示，也不在读路径上误删）
 func HasMovieDetail(mid int64) bool {
+	exists, err := CheckMovieDetailExists(mid)
+	if err != nil {
+		return true
+	}
+	return exists
+}
+
+// CheckMovieDetailExists 判断影片详情是否存在，查询失败时返回错误
+func CheckMovieDetailExists(mid int64) (bool, error) {
 	if mid <= 0 {
-		return false
+		return false, nil
 	}
 	var count int64
 	if err := db.Mdb.Model(&model.MovieDetailInfo{}).Where("mid = ?", mid).Limit(1).Count(&count).Error; err != nil {
 		log.Printf("HasMovieDetail Error: %v", err)
-		return false
+		return false, err
 	}
-	return count > 0
+	return count > 0, nil
 }
 
 func normalizeMovieDetailLists(detail *model.MovieDetail) {

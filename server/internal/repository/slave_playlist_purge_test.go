@@ -20,7 +20,7 @@ func setupSlavePlaylistPurgeTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := gdb.AutoMigrate(&model.FilmSource{}, &model.SlaveMoviePlaylist{}); err != nil {
+	if err := gdb.AutoMigrate(&model.FilmSource{}, &model.SlaveMoviePlaylist{}, &model.MoviePoster{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	orig := db.Mdb
@@ -71,5 +71,52 @@ func TestPurgeOwnSlavePlaylists_StopsWhenNotMaster(t *testing.T) {
 	deleted, err := PurgeOwnSlavePlaylists("s")
 	if err != nil || deleted != 0 || countSlavePlaylists(gdb, "s") != 5 {
 		t.Fatalf("slave source playlists must not be purged: deleted=%d err=%v", deleted, err)
+	}
+}
+
+func countPosters(gdb *gorm.DB, sourceID string) int64 {
+	var n int64
+	gdb.Unscoped().Model(&model.MoviePoster{}).Where("source_id = ?", sourceID).Count(&n)
+	return n
+}
+
+func TestPurgeDeletedSourceData(t *testing.T) {
+	gdb := setupSlavePlaylistPurgeTestDB(t)
+	gdb.Create(&model.FilmSource{Id: "kept", Name: "保留站", Uri: "https://kept.test", Grade: model.SlaveCollect})
+	seedSlavePlaylists(t, gdb, "gone", slavePlaylistPurgeBatch+3)
+	seedSlavePlaylists(t, gdb, "kept", 4)
+	gdb.Create(&model.MoviePoster{SourceId: "gone", MovieKey: "k1"})
+	gdb.Create(&model.MoviePoster{SourceId: "kept", MovieKey: "k1"})
+
+	PurgeDeletedSourceDataAsync("gone")
+	PurgeDeletedSourceDataAsync("kept") // 仍存在的站点不能被清理
+	WaitSlavePlaylistPurges()
+
+	if countSlavePlaylists(gdb, "gone") != 0 || countPosters(gdb, "gone") != 0 {
+		t.Fatalf("deleted source data should be purged")
+	}
+	if countSlavePlaylists(gdb, "kept") != 4 || countPosters(gdb, "kept") != 1 {
+		t.Fatalf("existing source data must be kept")
+	}
+}
+
+func TestResumeSourceDataPurges(t *testing.T) {
+	gdb := setupSlavePlaylistPurgeTestDB(t)
+	gdb.Create(&model.FilmSource{Id: "m", Name: "主站", Uri: "https://m.test", Grade: model.MasterCollect})
+	gdb.Create(&model.FilmSource{Id: "s", Name: "附属站", Uri: "https://s.test", Grade: model.SlaveCollect})
+	seedSlavePlaylists(t, gdb, "m", 5)       // 主站遗留的附属数据
+	seedSlavePlaylists(t, gdb, "s", 5)       // 正常附属数据
+	seedSlavePlaylists(t, gdb, "deleted", 5) // 已删除站点的残留
+	gdb.Create(&model.MoviePoster{SourceId: "deleted", MovieKey: "k1"})
+	gdb.Create(&model.MoviePoster{SourceId: "m", MovieKey: "k1"}) // 主站海报不属于清理范围
+
+	ResumeSourceDataPurges()
+	WaitSlavePlaylistPurges()
+
+	if countSlavePlaylists(gdb, "m") != 0 || countSlavePlaylists(gdb, "deleted") != 0 || countPosters(gdb, "deleted") != 0 {
+		t.Fatalf("leftovers should be purged on resume")
+	}
+	if countSlavePlaylists(gdb, "s") != 5 || countPosters(gdb, "m") != 1 {
+		t.Fatalf("valid data must be kept")
 	}
 }

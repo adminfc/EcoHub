@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"server/internal/config"
+	"server/internal/infra/ratelimit"
 	"server/internal/model/dto"
 	"server/internal/repository"
 	"server/internal/utils"
@@ -31,16 +32,12 @@ func PrivateAccessGuard() gin.HandlerFunc {
 			key = strings.TrimSpace(c.GetHeader("X-Provide-Key"))
 		}
 
-		// 1. 若携带了正确的 ProvideKey，放行
-		if expectedKey != "" && key != "" && subtle.ConstantTimeCompare([]byte(key), []byte(expectedKey)) == 1 {
+		// 1/2. 携带了 ProvideKey：正确放行，错误计入猜测次数
+		if key != "" && expectedKey != "" {
+			if !checkProvideKey(c, key, expectedKey) {
+				return
+			}
 			c.Next()
-			return
-		}
-
-		// 2. 若携带了错误 ProvideKey，直接返回私有化密钥错误提示
-		if key != "" && expectedKey != "" && subtle.ConstantTimeCompare([]byte(key), []byte(expectedKey)) != 1 {
-			dto.CustomResult(http.StatusForbidden, dto.FAILED, gin.H{"private_access": true}, "私有化订阅密钥错误，请核对后重试", c)
-			c.Abort()
 			return
 		}
 
@@ -65,8 +62,8 @@ func PrivateAccessGuard() gin.HandlerFunc {
 		}
 
 		if authToken != "" {
-			uc, err := utils.ParseToken(authToken)
-			if err == nil && uc != nil && uc.ID != "" {
+			// 与后台一致：token 必须仍是该用户当前的有效登录（退出、禁用、换设备登录后立即失效）
+			if uc, ok := repository.IsActiveUserToken(authToken); ok {
 				c.Set("user_id", uc.ID)
 				c.Set("role", uc.Role)
 				c.Next()
@@ -111,12 +108,34 @@ func ProvideKeyGuard() gin.HandlerFunc {
 			return
 		}
 
-		if subtle.ConstantTimeCompare([]byte(key), []byte(expectedKey)) != 1 {
-			dto.CustomResult(http.StatusForbidden, dto.FAILED, gin.H{"private_access": true}, "私有化订阅密钥错误，请核对后重试", c)
-			c.Abort()
+		if !checkProvideKey(c, key, expectedKey) {
 			return
 		}
 
 		c.Next()
 	}
+}
+
+var provideKeyLimiter = ratelimit.FailLimiter{
+	Prefix: config.ProvideKeyFailKey,
+	Max:    config.ProvideKeyMaxGuesses,
+	Window: config.ProvideKeyFailWindow,
+}
+
+// checkProvideKey 校验订阅密钥；同一 IP 在窗口期内尝试过太多不同的错误密钥后，暂时拒绝该 IP 的所有密钥校验。
+// 校验失败时已写入响应并 Abort，返回 false。
+func checkProvideKey(c *gin.Context, key, expectedKey string) bool {
+	ip := c.ClientIP()
+	if provideKeyLimiter.BlockedDistinct(ip) {
+		dto.CustomResult(http.StatusTooManyRequests, dto.FAILED, gin.H{"private_access": true}, "订阅密钥错误次数过多，请 10 分钟后再试", c)
+		c.Abort()
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(key), []byte(expectedKey)) != 1 {
+		provideKeyLimiter.FailDistinct(ip, key)
+		dto.CustomResult(http.StatusForbidden, dto.FAILED, gin.H{"private_access": true}, "私有化订阅密钥错误，请核对后重试", c)
+		c.Abort()
+		return false
+	}
+	return true
 }

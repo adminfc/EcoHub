@@ -33,8 +33,8 @@ func hasValidLogin(c *gin.Context) bool {
 	if token == "" {
 		return false
 	}
-	uc, err := utils.ParseToken(token)
-	return err == nil && uc != nil && uc.ID != ""
+	_, ok := repository.IsActiveUserToken(token)
+	return ok
 }
 
 // Status 当前访客是否可以观看：未开启私有化、已登录或已输入正确观看密码

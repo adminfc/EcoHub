@@ -68,7 +68,7 @@ func InitMysql() (err error) {
 	}
 
 	// 前台读链路已切快照表，连接池保持保守上限，避免采集期把 MySQL 连接打满。
-	sqlDB.SetMaxIdleConns(5)
+	sqlDB.SetMaxIdleConns(10)
 	sqlDB.SetMaxOpenConns(20)
 	sqlDB.SetConnMaxLifetime(time.Minute * 30)
 	sqlDB.SetConnMaxIdleTime(time.Minute * 5)

@@ -23,6 +23,8 @@ func SetupRouter() *gin.Engine {
 	r.Use(middleware.AccessLog())
 	r.Use(gin.Recovery())
 	r.Use(middleware.Cors())
+	// JSON / 文本响应 gzip 压缩（TVBox 等客户端直连 18080 时尤其有用）
+	r.Use(middleware.Gzip())
 
 	r.Static(config.FilmPictureAccess, config.FilmPictureUploadDir)
 
@@ -73,10 +75,11 @@ func SetupRouter() *gin.Engine {
 		sysConfig := manageRoute.Group(`/config`)
 		{
 			sysConfig.GET(`/basic`, handler.ManageHd.SiteBasicConfig)
-			sysConfig.POST(`/basic/update`, handler.ManageHd.UpdateSiteBasic)
+			sysConfig.POST(`/basic/update`, middleware.AdminAccess(), handler.ManageHd.UpdateSiteBasic)
 
 			sysConfig.GET(`/access`, handler.ManageHd.SiteAccessConfig)
-			sysConfig.POST(`/access/update`, handler.ManageHd.UpdateSiteAccess)
+			// 私有化开关与订阅密钥决定整站是否公开，仅超级管理员可改
+			sysConfig.POST(`/access/update`, middleware.AdminAccess(), handler.ManageHd.UpdateSiteAccess)
 
 			sysConfig.GET(`/tip`, handler.ManageHd.SiteTipConfig)
 			sysConfig.POST(`/tip/update`, handler.ManageHd.UpdateSiteTip)
@@ -146,7 +149,7 @@ func SetupRouter() *gin.Engine {
 		{
 			userRoute.GET(`/info`, handler.UserHd.UserInfo)
 			userRoute.GET(`/list`, handler.UserHd.UserListPage)
-			userRoute.POST(`/add`, handler.UserHd.UserAdd)
+			userRoute.POST(`/add`, middleware.AdminAccess(), handler.UserHd.UserAdd)
 			userRoute.POST(`/update`, handler.UserHd.UserUpdate)
 			userRoute.POST(`/del`, handler.UserHd.UserDelete)
 		}

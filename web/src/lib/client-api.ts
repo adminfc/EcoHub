@@ -31,6 +31,8 @@ instance.interceptors.response.use(
       }
     } else if (error.response?.status === 403) {
       message.error(error.response.data?.msg || "无访问权限");
+    } else if (error.response?.status === 429) {
+      message.error(error.response.data?.msg || "操作过于频繁，请稍后再试");
     } else {
       message.error("服务器繁忙，请稍后再试");
     }

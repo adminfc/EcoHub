@@ -249,7 +249,17 @@ const (
 	ViewUnlockFailWindow = 10 * time.Minute
 	// ViewUnlockFailKey 观看密码错误计数 Redis key 前缀
 	ViewUnlockFailKey = RedisKeyPrefix + ":ViewUnlock:Fail"
-	UserTokenKey      = RedisKeyPrefix + ":User:Token:%d"
+	// LoginFailIPKey / LoginFailUserKey 登录失败计数（按 IP、按账号）
+	LoginFailIPKey    = RedisKeyPrefix + ":Login:FailIP"
+	LoginFailUserKey  = RedisKeyPrefix + ":Login:FailUser"
+	LoginIPMaxFails   = 10
+	LoginUserMaxFails = 30
+	LoginFailWindow   = 15 * time.Minute
+	// ProvideKeyFailKey 同一 IP 尝试过的不同错误订阅密钥（去重计数）
+	ProvideKeyFailKey    = RedisKeyPrefix + ":ProvideKey:Fail"
+	ProvideKeyMaxGuesses = 20
+	ProvideKeyFailWindow = 10 * time.Minute
+	UserTokenKey         = RedisKeyPrefix + ":User:Token:%d"
 )
 
 func isTestEnv() bool {
@@ -327,6 +337,9 @@ func InitConfig() {
 	jwtSecret := os.Getenv("JWT_SECRET")
 	if jwtSecret == "" {
 		panic("环境变量缺失: JWT_SECRET")
+	}
+	if err := validateJwtSecret(jwtSecret); err != nil {
+		panic(err.Error())
 	}
 	JwtSecret = jwtSecret
 
@@ -455,4 +468,25 @@ func loadCollectRuntimeConfig() {
 func GetRootMysqlDsn() string {
 	return fmt.Sprintf("%s:%s@tcp(%s:%s)/?charset=utf8mb4&parseTime=True&loc=Local",
 		MysqlUser, MysqlPass, MysqlHost, MysqlPort)
+}
+
+// publicDefaultJwtSecrets 曾写在公开 compose 文件中的默认密钥；用它签发的 token 任何人都能伪造
+var publicDefaultJwtSecrets = []string{
+	"ecohub_2026!local@dev_secret$001",
+	"ecohub_2026!local@dev_secret$$001",
+}
+
+// MinJwtSecretLen JWT_SECRET 最短长度
+const MinJwtSecretLen = 16
+
+func validateJwtSecret(secret string) error {
+	for _, d := range publicDefaultJwtSecrets {
+		if secret == d {
+			return fmt.Errorf("JWT_SECRET 仍是公开的默认值，任何人都能伪造登录凭证；请在 .env 中改为至少 %d 位的随机字符串（例如 openssl rand -hex 32）", MinJwtSecretLen)
+		}
+	}
+	if len(secret) < MinJwtSecretLen {
+		return fmt.Errorf("JWT_SECRET 过短（%d 位），请改为至少 %d 位的随机字符串（例如 openssl rand -hex 32）", len(secret), MinJwtSecretLen)
+	}
+	return nil
 }
