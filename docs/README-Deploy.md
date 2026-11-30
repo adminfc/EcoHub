@@ -1,5 +1,9 @@
 # EcoHub 部署指南
 
+> **本仓库为自行维护版本，请以 [README 快速开始](../README.md#快速开始) 的「源码构建部署」为准。**
+> 下文中 `ghcr.io/fe-spark/ecohub` 发布镜像、`docker compose pull` 更新、后台「立即升级」与挂载 `/var/run/docker.sock` 等内容来自上游，不适用于本仓库：
+> 上游 v3 与 v2 数据库不兼容，拉取上游镜像会导致数据无法使用并丢失本仓库的定制功能。环境变量、反向代理、排障等通用内容仍可参考。
+
 中文 | [English](./README-Deploy_EN.md)
 
 发布镜像 `ghcr.io/fe-spark/ecohub`（All-in-One：同容器 Supervisord 托管 Go API `:8080` 与 Next.js `:3000`）。可选用 **安装脚本**、**1Panel** 或 **手动部署**。
