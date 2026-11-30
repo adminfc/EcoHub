@@ -141,11 +141,6 @@ func (s *CollectService) updateFilmSource(source model.FilmSource, collector *[]
 				syslog.Errorf("[Collect] 自动降级旧主站失败: %v", err)
 				return errors.New("主站自动降级失败，请重试")
 			}
-			// 附属站升级为主站：硬物理删除该站点在附属播放列表中的历史残留，避免自挂接重复及软删除墓碑唯一键冲突
-			if err := tx.Unscoped().Where("source_id = ?", source.Id).Delete(&model.SlaveMoviePlaylist{}).Error; err != nil {
-				syslog.Errorf("[Collect] 清理历史附属播放列表失败: %v", err)
-				return errors.New("清理历史附属播放列表失败，请重试")
-			}
 			if err := repository.DeleteFailureRecordsByOriginIdTx(tx, source.Id); err != nil {
 				syslog.Errorf("[Collect] 清理关联失败记录失败: %v", err)
 				return errors.New("清理关联失败记录失败，请重试")
@@ -166,6 +161,12 @@ func (s *CollectService) updateFilmSource(source model.FilmSource, collector *[]
 		return err
 	}
 
+	if masterLookup {
+		// 附属站升级为主站：后台分批硬删除该站点作为附属站时的播放列表，避免自挂接重复及唯一键冲突。
+		// 该站常有十几万行，放在上面的事务中会超过 MySQL readTimeout 导致整次切换回滚。
+		// 在主站数据重置之后再启动，避免与重置并发写库；重置失败时也照常清理（该站已是主站）。
+		defer repository.PurgeOwnSlavePlaylistsAsync(source.Id)
+	}
 	if masterLookup || masterUriChanged || masterFormatChanged {
 		if err := filmrepo.ClearMasterDataBySourceIDsFast(affectedSourceIDs...); err != nil {
 			syslog.Errorf("[Collect] 主站切换数据清理失败: %v", err)
@@ -303,6 +304,10 @@ func (s *CollectService) BatchUpdateFilmSourceState(ids []string, state bool) er
 func (s *CollectService) SaveFilmSource(source model.FilmSource) error {
 	// 强制单主站机制：如果新增站点为主站，自动降级现有主站
 	if source.Grade == model.MasterCollect {
+		// 新增主站会清空主站数据表，与编辑时切换主站一致：必须先停止所有采集任务
+		if spider.IsAnyTaskRunning() {
+			return errors.New("当前有采集任务正在运行，请先停止所有任务后再新增主站")
+		}
 		if source.Id == "" {
 			source.Id = utils.GenerateHashKey(source.Uri)
 		}
@@ -318,9 +323,6 @@ func (s *CollectService) SaveFilmSource(source model.FilmSource) error {
 			if err := repository.DemoteExistingMasterTx(tx); err != nil {
 				return err
 			}
-			if err := tx.Unscoped().Where("source_id = ?", source.Id).Delete(&model.SlaveMoviePlaylist{}).Error; err != nil {
-				return err
-			}
 			if err := repository.DeleteFailureRecordsByOriginIdTx(tx, source.Id); err != nil {
 				return err
 			}
@@ -328,6 +330,8 @@ func (s *CollectService) SaveFilmSource(source model.FilmSource) error {
 		}); err != nil {
 			return err
 		}
+		// 同一地址曾作为附属站采集过时会留下播放列表；主站数据重置之后再在后台分批清理
+		defer repository.PurgeOwnSlavePlaylistsAsync(source.Id)
 		if err := filmrepo.ClearMasterDataBySourceIDsFast(affectedSourceIDs...); err != nil {
 			syslog.Errorf("[Collect] 新主站接管前数据清理失败: %v", err)
 			return errors.New("主站切换数据清理失败，请重试")
@@ -365,6 +369,10 @@ func (s *CollectService) DelFilmSource(id string) error {
 	}
 	if src.Grade == model.MasterCollect {
 		return errors.New("主站点无法直接删除，请先将其他附属站设为主站后再删除")
+	}
+	// 停止采集只会发出取消信号；正在写库的批次可能在删除后把数据写回，因此要求先停止该站采集
+	if spider.IsTaskRunning(id) {
+		return errors.New("该采集站正在采集，请先停止采集任务后再删除")
 	}
 	if err := repository.DelCollectResource(id); err != nil {
 		return err

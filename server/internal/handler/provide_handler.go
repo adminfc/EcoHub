@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -186,6 +187,10 @@ func (h *ProvideHandler) HandleProvide(c *gin.Context) {
 				"filters":   filters,
 			})
 		} else {
+			// 详情列表每页最多只能取回 MaxProvideVodDetailBatch 部影片，limit 超过时会漏片
+			if limit > service.MaxProvideVodDetailBatch {
+				limit = service.MaxProvideVodDetailBatch
+			}
 			page, pagecount, total, vodListSimple, err := service.ProvideSvc.GetVodList(t, cid, pg, wd, h_param, year, area, lang, plot, sort, limit)
 			if err != nil {
 				c.JSON(200, gin.H{"code": 0, "msg": err.Error()})
@@ -237,6 +242,14 @@ func (h *ProvideHandler) HandleProvide(c *gin.Context) {
 	}
 }
 
+// resolveProvideAssetURL 将以 / 开头的站内路径（如 /upload/xxx.png）补全为当前访问域名下的绝对地址
+func resolveProvideAssetURL(baseURL, raw string) string {
+	if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") {
+		return baseURL + raw
+	}
+	return raw
+}
+
 // HandleProvideConfig 提供给 TVBox/影视仓 的一键网络配置 (config.json)。
 // 对应路由：
 //   - GET /api/provide/tvbox (推荐：语义明确的标准端点)
@@ -270,10 +283,11 @@ func (h *ProvideHandler) HandleProvideConfig(c *gin.Context) {
 		baseVodApi = apiPath + "?key=" + url.QueryEscape(key)
 	}
 
+	tvbox := repository.GetSiteBasic().TVBox
 	sites := []gin.H{
 		{
 			"key":         "EcoHub",
-			"name":        "🌟 EcoHub 私人影视库全量",
+			"name":        tvbox.SiteName,
 			"type":        1,
 			"api":         baseVodApi,
 			"searchable":  1,
@@ -283,6 +297,9 @@ func (h *ProvideHandler) HandleProvideConfig(c *gin.Context) {
 	}
 
 	for _, source := range repository.GetCollectSourceList() {
+		if tvbox.HideSources {
+			break
+		}
 		if !source.State {
 			continue
 		}
@@ -292,7 +309,7 @@ func (h *ProvideHandler) HandleProvideConfig(c *gin.Context) {
 		}
 		sites = append(sites, gin.H{
 			"key":         "source_" + source.Id,
-			"name":        "📡 " + source.Name,
+			"name":        tvbox.FormatSourceName(source.Name),
 			"type":        1,
 			"api":         sourceApi,
 			"searchable":  1,
@@ -302,10 +319,13 @@ func (h *ProvideHandler) HandleProvideConfig(c *gin.Context) {
 	}
 
 	configJson := gin.H{
-		"spider":    "",
-		"wallpaper": "",
-		"logo":      "",
+		"spider":    resolveProvideAssetURL(baseURL, tvbox.Spider),
+		"wallpaper": resolveProvideAssetURL(baseURL, tvbox.Wallpaper),
+		"logo":      resolveProvideAssetURL(baseURL, tvbox.Logo),
 		"sites":     sites,
+	}
+	if lives := buildProvideLives(baseURL, key, repository.GetTVBoxLiveConfig()); len(lives) > 0 {
+		configJson["lives"] = lives
 	}
 	if db.Rdb != nil {
 		if data, err := json.Marshal(configJson); err == nil {
@@ -314,6 +334,52 @@ func (h *ProvideHandler) HandleProvideConfig(c *gin.Context) {
 	}
 
 	c.JSON(200, configJson)
+}
+
+// buildProvideLives 生成 TVBox config.json 的 lives[]（type=0：TXT / M3U 直播源）
+func buildProvideLives(baseURL, key string, live model.TVBoxLiveConfig) []gin.H {
+	lives := make([]gin.H, 0, len(live.Lives)+1)
+	appendLive := func(name, liveURL, epg, logo, ua string) {
+		item := gin.H{"name": name, "type": 0, "url": liveURL}
+		if epg != "" {
+			item["epg"] = resolveProvideAssetURL(baseURL, epg)
+		}
+		if logo != "" {
+			item["logo"] = resolveProvideAssetURL(baseURL, logo)
+		}
+		if ua != "" {
+			item["ua"] = ua
+		}
+		lives = append(lives, item)
+	}
+
+	if live.HasCustomChannels() {
+		customURL := baseURL + "/api/provide/tvbox/live"
+		if key != "" {
+			customURL += "?key=" + url.QueryEscape(key)
+		}
+		c := live.Custom
+		appendLive(c.Name, customURL, c.EPG, c.Logo, c.UA)
+	}
+	for _, l := range live.Lives {
+		if !l.Enabled {
+			continue
+		}
+		appendLive(l.Name, resolveProvideAssetURL(baseURL, l.URL), l.EPG, l.Logo, l.UA)
+	}
+	return lives
+}
+
+// HandleProvideLiveChannels 输出后台维护的自定义直播频道列表（TXT / M3U 原文）
+// 对应路由：GET /api/provide/tvbox/live（与 /tvbox 共用订阅密钥校验）
+func (h *ProvideHandler) HandleProvideLiveChannels(c *gin.Context) {
+	live := repository.GetTVBoxLiveConfig()
+	if !live.HasCustomChannels() {
+		c.String(http.StatusNotFound, "未配置自定义直播频道")
+		return
+	}
+	c.Header("Cache-Control", "no-cache")
+	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(live.Custom.Content+"\n"))
 }
 
 // HandleProvideApp 提供给 EcoHub 官方原生客户端（OHOS / Android）的软件源描述配置
@@ -342,4 +408,3 @@ func (h *ProvideHandler) HandleProvideApp(c *gin.Context) {
 		},
 	})
 }
-

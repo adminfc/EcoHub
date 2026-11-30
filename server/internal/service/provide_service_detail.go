@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"server/internal/config"
 	"server/internal/infra/db"
@@ -15,6 +16,10 @@ import (
 )
 
 const maxProvideVodDetailBatch = 100
+
+// MaxProvideVodDetailBatch 单次详情查询最多返回的影片数；videolist/detail 分页的 limit 不得超过它，
+// 否则客户端按 limit 计算页数会跳过超出部分的影片
+const MaxProvideVodDetailBatch = maxProvideVodDetailBatch
 
 // GetVodDetail 获取视频详情（带播放列表）
 func (p *ProvideService) GetVodDetail(ids []string) []model.FilmDetail {
@@ -72,29 +77,41 @@ func (p *ProvideService) GetVodDetail(ids []string) []model.FilmDetail {
 		}
 	}
 
-	detailList := make([]model.FilmDetail, 0, len(snapshots))
-	for _, s := range snapshots {
-		voPtr, ok := cachedVos[s.Mid]
-		var vo model.MovieDetailVo
-		if ok && voPtr != nil {
-			vo = *voPtr
-		} else {
-			fetchedVo, err := IndexSvc.GetFilmDetail(int(s.Mid))
-			if err != nil {
-				continue
-			}
-			vo = fetchedVo
-		}
-
-		if vo.Id == 0 && vo.Name == "" {
+	// 缓存未命中的影片并发加载（逐部串行加载时，一页 20 部冷数据约需 1 秒）
+	vos := make([]*model.MovieDetailVo, len(snapshots))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, provideDetailLoadConcurrency)
+	for i, s := range snapshots {
+		if voPtr, ok := cachedVos[s.Mid]; ok && voPtr != nil {
+			vos[i] = voPtr
 			continue
 		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, mid int64) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if fetched, err := IndexSvc.GetFilmDetail(int(mid)); err == nil {
+				vos[i] = &fetched
+			}
+		}(i, s.Mid)
+	}
+	wg.Wait()
 
-		detailList = append(detailList, formatProvideFilmDetail(s, vo))
+	detailList := make([]model.FilmDetail, 0, len(snapshots))
+	for i, s := range snapshots {
+		vo := vos[i]
+		if vo == nil || (vo.Id == 0 && vo.Name == "") {
+			continue
+		}
+		detailList = append(detailList, formatProvideFilmDetail(s, *vo))
 	}
 
 	return detailList
 }
+
+// provideDetailLoadConcurrency 批量详情并发加载上限，避免占满数据库连接池
+const provideDetailLoadConcurrency = 8
 
 func formatProvideFilmDetail(snapshot model.FilmListSnapshot, movieDetailVo model.MovieDetailVo) model.FilmDetail {
 	typeID, typeName := resolveProvideTypeFromSnapshot(snapshot)

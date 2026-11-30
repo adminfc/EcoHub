@@ -18,6 +18,19 @@ import styles from "./index.module.less";
 
 const fieldClassNames = { affixWrapper: styles.field };
 
+/** 只允许跳回本站路径；/\evil.com、//evil.com 等会被浏览器解析成外站，一律回到后台首页 */
+function resolveLoginRedirect(raw: string | null): string {
+  if (!raw) return "/manage";
+  try {
+    const target = new URL(raw, window.location.origin);
+    if (target.origin !== window.location.origin) return "/manage";
+    if (target.pathname.startsWith("/login")) return "/manage";
+    return target.pathname + target.search + target.hash;
+  } catch {
+    return "/manage";
+  }
+}
+
 export default function LoginPageView() {
   const [userName, setUserName] = useState("");
   const [password, setPassword] = useState("");
@@ -39,7 +52,7 @@ export default function LoginPageView() {
         message.success("登录成功");
         const searchParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
         const redirect = searchParams?.get("redirect");
-        const targetUrl = redirect && redirect.startsWith("/") && !redirect.startsWith("//") ? redirect : "/manage";
+        const targetUrl = resolveLoginRedirect(redirect);
         window.location.href = targetUrl;
       } else {
         message.error(resp.msg || "登录失败");

@@ -100,7 +100,8 @@ func TestCollectService_SaveFilmSource_MasterCleansSlavePlaylists(t *testing.T) 
 		t.Fatalf("expected old master to be demoted to SlaveCollect, got %v", oldMaster.Grade)
 	}
 
-	// 2. 新主站历史残留必须被物理清空
+	// 2. 新主站历史残留必须被物理清空（后台分批清理）
+	repository.WaitSlavePlaylistPurges()
 	var slaveCount int64
 	gdb.Model(&model.SlaveMoviePlaylist{}).Where("source_id = ?", "src_new").Count(&slaveCount)
 	if slaveCount != 0 {

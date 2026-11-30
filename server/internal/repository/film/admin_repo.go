@@ -231,18 +231,74 @@ func InvalidateMasterSwitchCaches() {
 	}
 }
 
-// CleanEmptyFilms 清理所有片名为空或无法识别大类(Pid=0)的垃圾记录
+// filmCleanBatchSize 批量清理影片时每个事务处理的 mid 数量
+const filmCleanBatchSize = 500
+
+// CleanEmptyFilms 清理所有片名为空或无法识别大类(Pid=0)的垃圾记录。
+// 按批次删除并在每批结束后统一清理缓存；逐条删除时每部影片都会扫描整个 Redis keyspace，
+// 分类映射变更后可能有上千部影片，会长时间阻塞采集发布。
 func CleanEmptyFilms() int64 {
 	var infos []model.FilmIndex
-	db.Mdb.Where("name = ? OR name IS NULL OR pid = 0", "").Find(&infos)
+	if err := db.Mdb.Select("mid", "pid").Where("name = ? OR name IS NULL OR pid = 0", "").Find(&infos).Error; err != nil {
+		log.Printf("CleanEmptyFilms Error: %v", err)
+		return 0
+	}
 	if len(infos) == 0 {
 		return 0
 	}
-	for _, info := range infos {
-		_ = DelFilmSearch(info.Mid)
-		cache.ClearSearchTagsCache(info.Pid)
+	pidSet := make(map[int64]struct{})
+	var deleted int64
+	for start := 0; start < len(infos); start += filmCleanBatchSize {
+		end := min(start+filmCleanBatchSize, len(infos))
+		mids := make([]int64, 0, end-start)
+		for _, info := range infos[start:end] {
+			if info.Mid > 0 {
+				mids = append(mids, info.Mid)
+				pidSet[info.Pid] = struct{}{}
+			}
+		}
+		if len(mids) == 0 {
+			continue
+		}
+		if err := db.Mdb.Transaction(func(tx *gorm.DB) error { return delFilmSearchBatchTx(tx, mids) }); err != nil {
+			log.Printf("CleanEmptyFilms Delete Error: %v", err)
+			break
+		}
+		snapshot.DeleteActiveSnapshotsByMids(mids...)
+		deleted += int64(len(mids))
 	}
-	return int64(len(infos))
+	for pid := range pidSet {
+		cache.ClearSearchTagsCache(pid)
+	}
+	cache.ClearTVBoxListCache()
+	return deleted
+}
+
+// delFilmSearchBatchTx 与 DelFilmSearch 相同的级联删除，按一批 mid 执行
+func delFilmSearchBatchTx(tx *gorm.DB, mids []int64) error {
+	var matchKeys []string
+	if err := tx.Model(&model.MovieMatchKey{}).Where("mid IN ?", mids).Pluck("match_key", &matchKeys).Error; err != nil {
+		return err
+	}
+	for start := 0; start < len(matchKeys); start += filmCleanBatchSize {
+		end := min(start+filmCleanBatchSize, len(matchKeys))
+		if err := tx.Unscoped().Where("movie_key IN ?", matchKeys[start:end]).Delete(&model.SlaveMoviePlaylist{}).Error; err != nil {
+			return err
+		}
+	}
+	if err := tx.Where("mid IN ?", mids).Delete(&model.FilmIndex{}).Error; err != nil {
+		return err
+	}
+	if err := tx.Where("mid IN ?", mids).Delete(&model.MovieDetailInfo{}).Error; err != nil {
+		return err
+	}
+	if err := tx.Where("mid IN ?", mids).Delete(&model.MovieMatchKey{}).Error; err != nil {
+		return err
+	}
+	if err := tx.Where("global_mid IN ?", mids).Delete(&model.MovieSourceMapping{}).Error; err != nil {
+		return err
+	}
+	return tx.Where("mid IN ?", mids).Delete(&model.Banner{}).Error
 }
 
 // CleanSearchWithoutDetail 清理影片索引存在但 movie_detail_info 缺失的脏记录。
@@ -281,28 +337,35 @@ func CleanSearchWithoutDetail() int64 {
 		return 0
 	}
 
-	err = db.Mdb.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("mid IN ?", mids).Delete(&model.FilmIndex{}).Error; err != nil {
-			return err
+	// 分批删除，避免一次性超长 IN 列表与超大事务
+	done := 0
+	for start := 0; start < len(mids); start += filmCleanBatchSize {
+		chunk := mids[start:min(start+filmCleanBatchSize, len(mids))]
+		err = db.Mdb.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("mid IN ?", chunk).Delete(&model.FilmIndex{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("mid IN ?", chunk).Delete(&model.MovieDetailInfo{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("mid IN ?", chunk).Delete(&model.MovieMatchKey{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("global_mid IN ?", chunk).Delete(&model.MovieSourceMapping{}).Error; err != nil {
+				return err
+			}
+			return tx.Where("mid IN ?", chunk).Delete(&model.Banner{}).Error
+		})
+		if err != nil {
+			log.Printf("CleanSearchWithoutDetail Delete Error: %v", err)
+			break
 		}
-		if err := tx.Where("mid IN ?", mids).Delete(&model.MovieDetailInfo{}).Error; err != nil {
-			return err
-		}
-		if err := tx.Where("mid IN ?", mids).Delete(&model.MovieMatchKey{}).Error; err != nil {
-			return err
-		}
-		if err := tx.Where("global_mid IN ?", mids).Delete(&model.MovieSourceMapping{}).Error; err != nil {
-			return err
-		}
-		if err := tx.Where("mid IN ?", mids).Delete(&model.Banner{}).Error; err != nil {
-			return err
-		}
-		return nil
-	})
-	if err != nil {
-		log.Printf("CleanSearchWithoutDetail Delete Error: %v", err)
+		done = start + len(chunk)
+	}
+	if done == 0 {
 		return 0
 	}
+	mids = mids[:done]
 
 	if len(pidSet) > 0 {
 		pids := make([]int64, 0, len(pidSet))

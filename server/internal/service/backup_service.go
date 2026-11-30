@@ -9,6 +9,7 @@ import (
 	"server/internal/model"
 	"server/internal/notify"
 	"server/internal/repository"
+	filmrepo "server/internal/repository/film"
 	"server/internal/spider"
 )
 
@@ -33,6 +34,7 @@ func (s *BackupService) ExportConfig() model.ConfigBackup {
 	}
 
 	site := repository.GetSiteBasic()
+	tvboxLive := repository.GetTVBoxLiveConfig()
 	notifyCfg := repository.GetNotifyConfig()
 
 	rules, _ := repository.ListAllMappingRules(repository.MappingRuleQuery{})
@@ -52,6 +54,7 @@ func (s *BackupService) ExportConfig() model.ConfigBackup {
 		ExportedAt:   time.Now().Format(time.RFC3339),
 		AppVersion:   config.Version,
 		Site:         &site,
+		TVBoxLive:    &tvboxLive,
 		FilmSources:  sources,
 		CronTasks:    tasks,
 		Banners:      banners,
@@ -70,9 +73,9 @@ func (s *BackupService) ImportConfig(req model.ConfigBackupImportRequest) error 
 		return fmt.Errorf("不支持的备份版本：%d（当前支持 %d）", backup.Version, model.ConfigBackupVersion)
 	}
 
-	// 导入采集站前先停采集，避免写入冲突
-	if req.Modules.FilmSources || req.Modules.CronTasks {
-		spider.StopAllTasks()
+	// 导入采集站会替换主站并清空主站数据；停止采集只发出取消信号、不会等待写库结束，因此要求先手动停止
+	if (req.Modules.FilmSources || req.Modules.CronTasks) && spider.IsAnyTaskRunning() {
+		return errors.New("当前有采集任务正在运行，请先停止所有任务后再导入采集站或定时任务")
 	}
 
 	if req.Modules.Site {
@@ -82,6 +85,13 @@ func (s *BackupService) ImportConfig(req model.ConfigBackupImportRequest) error 
 		if err := repository.SaveSiteBasic(*backup.Site); err != nil {
 			return fmt.Errorf("导入网站配置失败: %w", err)
 		}
+		// 旧版备份没有直播配置，此时保留当前配置
+		if backup.TVBoxLive != nil {
+			if err := repository.SaveTVBoxLiveConfig(*backup.TVBoxLive); err != nil {
+				return fmt.Errorf("导入 TVBox 直播配置失败: %w", err)
+			}
+		}
+		clearProvideNetworkConfigCache()
 	}
 
 	if req.Modules.FilmSources {
@@ -90,7 +100,8 @@ func (s *BackupService) ImportConfig(req model.ConfigBackupImportRequest) error 
 			list = []model.FilmSource{}
 		}
 		// 导入前清理旧站限流器
-		for _, src := range repository.GetCollectSourceList() {
+		oldSources := repository.GetCollectSourceList()
+		for _, src := range oldSources {
 			spider.ClearLimiter(src.Id)
 		}
 		if err := repository.ReplaceCollectSources(list); err != nil {
@@ -98,6 +109,9 @@ func (s *BackupService) ImportConfig(req model.ConfigBackupImportRequest) error 
 		}
 		for _, src := range list {
 			spider.ClearLimiter(src.Id)
+		}
+		if err := s.afterSourcesReplaced(oldSources, repository.GetCollectSourceList()); err != nil {
+			return err
 		}
 		clearProvideNetworkConfigCache()
 	}
@@ -151,5 +165,55 @@ func (s *BackupService) ImportConfig(req model.ConfigBackupImportRequest) error 
 		}
 	}
 
+	return nil
+}
+
+// afterSourcesReplaced 导入采集站后的收尾：主站变化时走与「切换主站」相同的数据重置，
+// 并在后台清理被移除采集站与新主站遗留的附属数据。
+func (s *BackupService) afterSourcesReplaced(oldSources, newSources []model.FilmSource) error {
+	oldMaster, newMaster := "", ""
+	oldIDs := make(map[string]struct{}, len(oldSources))
+	for _, src := range oldSources {
+		oldIDs[src.Id] = struct{}{}
+		if src.Grade == model.MasterCollect {
+			oldMaster = src.Id
+		}
+	}
+	newIDs := make(map[string]struct{}, len(newSources))
+	for _, src := range newSources {
+		newIDs[src.Id] = struct{}{}
+		if src.Grade == model.MasterCollect {
+			newMaster = src.Id
+		}
+	}
+
+	// 被移除采集站的数据在函数结束（主站重置完成）后再后台清理，避免与重置并发写库
+	defer func() {
+		for id := range oldIDs {
+			if _, kept := newIDs[id]; !kept {
+				repository.PurgeDeletedSourceDataAsync(id)
+			}
+		}
+	}()
+
+	if oldMaster == newMaster {
+		return nil
+	}
+	affected := make([]string, 0, 2)
+	for _, id := range []string{oldMaster, newMaster} {
+		if id != "" {
+			affected = append(affected, id)
+		}
+	}
+	if err := filmrepo.ClearMasterDataBySourceIDsFast(affected...); err != nil {
+		return fmt.Errorf("导入后主站切换数据清理失败: %w", err)
+	}
+	if newMaster == "" {
+		return nil
+	}
+	repository.PurgeOwnSlavePlaylistsAsync(newMaster)
+	if err := SpiderSvc.SyncMasterCategoryTree(); err != nil {
+		return fmt.Errorf("导入后同步主站分类树失败: %w", err)
+	}
 	return nil
 }

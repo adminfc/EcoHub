@@ -23,6 +23,8 @@ func SetupRouter() *gin.Engine {
 	r.Use(middleware.AccessLog())
 	r.Use(gin.Recovery())
 	r.Use(middleware.Cors())
+	// JSON / 文本响应 gzip 压缩（TVBox 等客户端直连 18080 时尤其有用）
+	r.Use(middleware.Gzip())
 
 	r.Static(config.FilmPictureAccess, config.FilmPictureUploadDir)
 
@@ -36,6 +38,10 @@ func SetupRouter() *gin.Engine {
 	api.GET(`/config/basic`, handler.ManageHd.SiteBasicConfig)
 	api.POST(`/login`, handler.UserHd.Login)
 	api.POST(`/logout`, middleware.AuthToken(), handler.UserHd.Logout)
+
+	// 私有化模式下的观看密码（即订阅密钥）校验，网页端输入一次后长期有效
+	api.GET(`/view/status`, handler.ViewHd.Status)
+	api.POST(`/view/unlock`, handler.ViewHd.Unlock)
 
 	// 前台业务接口，开启私有化模式时需携带有效登录态
 	frontApi := api.Group("/", middleware.PrivateAccessGuard())
@@ -69,16 +75,24 @@ func SetupRouter() *gin.Engine {
 		sysConfig := manageRoute.Group(`/config`)
 		{
 			sysConfig.GET(`/basic`, handler.ManageHd.SiteBasicConfig)
-			sysConfig.POST(`/basic/update`, handler.ManageHd.UpdateSiteBasic)
+			sysConfig.POST(`/basic/update`, middleware.AdminAccess(), handler.ManageHd.UpdateSiteBasic)
 
 			sysConfig.GET(`/access`, handler.ManageHd.SiteAccessConfig)
-			sysConfig.POST(`/access/update`, handler.ManageHd.UpdateSiteAccess)
+			// 私有化开关与订阅密钥决定整站是否公开，仅超级管理员可改
+			sysConfig.POST(`/access/update`, middleware.AdminAccess(), handler.ManageHd.UpdateSiteAccess)
 
 			sysConfig.GET(`/tip`, handler.ManageHd.SiteTipConfig)
 			sysConfig.POST(`/tip/update`, handler.ManageHd.UpdateSiteTip)
 
 			sysConfig.GET(`/notice`, handler.ManageHd.SiteNoticeConfig)
 			sysConfig.POST(`/notice/update`, handler.ManageHd.UpdateSiteNotice)
+
+			// TVBox 一键配置输出定制（spider jar 会在客户端执行，仅超级管理员可改）
+			sysConfig.GET(`/tvbox`, handler.ManageHd.SiteTVBoxConfig)
+			sysConfig.POST(`/tvbox/update`, middleware.AdminAccess(), handler.ManageHd.UpdateSiteTVBox)
+			// TVBox 直播电视频道（与上同为超级管理员可改）
+			sysConfig.GET(`/tvbox/live`, handler.ManageHd.TVBoxLiveConfig)
+			sysConfig.POST(`/tvbox/live/update`, middleware.AdminAccess(), handler.ManageHd.UpdateTVBoxLive)
 
 			// 通知配置（仅超级管理员）
 			sysConfig.GET(`/notify`, middleware.AdminAccess(), handler.NotifyHd.GetNotifyConfig)
@@ -135,7 +149,7 @@ func SetupRouter() *gin.Engine {
 		{
 			userRoute.GET(`/info`, handler.UserHd.UserInfo)
 			userRoute.GET(`/list`, handler.UserHd.UserListPage)
-			userRoute.POST(`/add`, handler.UserHd.UserAdd)
+			userRoute.POST(`/add`, middleware.AdminAccess(), handler.UserHd.UserAdd)
 			userRoute.POST(`/update`, handler.UserHd.UserUpdate)
 			userRoute.POST(`/del`, handler.UserHd.UserDelete)
 		}
@@ -237,6 +251,8 @@ func SetupRouter() *gin.Engine {
 		// 替代方案：第三方 TVBox / 影视仓配置推荐统一使用 /api/provide/tvbox；EcoHub 原生客户端请使用 /api/provide/app。
 		provideRoute.GET(`/config`, handler.ProvideHd.HandleProvideConfig)
 		provideRoute.GET(`/tvbox`, handler.ProvideHd.HandleProvideConfig)
+		// 站内托管的自定义直播频道列表（TXT / M3U），由 /tvbox 的 lives 引用
+		provideRoute.GET(`/tvbox/live`, handler.ProvideHd.HandleProvideLiveChannels)
 		provideRoute.GET(`/app`, handler.ProvideHd.HandleProvideApp)
 	}
 

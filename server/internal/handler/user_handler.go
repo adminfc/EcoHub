@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"server/internal/config"
+	"server/internal/infra/ratelimit"
 	"server/internal/model"
 	"server/internal/model/dto"
 	"server/internal/service"
@@ -32,6 +34,11 @@ func clearAuthCookie(c *gin.Context) {
 	c.SetCookie(config.AuthCookieName, "", -1, "/", "", useSecureCookie(c), true)
 }
 
+var (
+	loginIPLimiter   = ratelimit.FailLimiter{Prefix: config.LoginFailIPKey, Max: config.LoginIPMaxFails, Window: config.LoginFailWindow}
+	loginUserLimiter = ratelimit.FailLimiter{Prefix: config.LoginFailUserKey, Max: config.LoginUserMaxFails, Window: config.LoginFailWindow}
+)
+
 // Login 管理员登录接口
 func (h *UserHandler) Login(c *gin.Context) {
 	var u model.User
@@ -43,11 +50,23 @@ func (h *UserHandler) Login(c *gin.Context) {
 		dto.Failed("用户名和密码信息不能为空", c)
 		return
 	}
+	account := strings.ToLower(strings.TrimSpace(u.UserName))
+	ip := c.ClientIP()
+	if loginIPLimiter.Blocked(ip) || loginUserLimiter.Blocked(account) {
+		dto.CustomResult(http.StatusTooManyRequests, dto.FAILED, nil, "登录失败次数过多，请 15 分钟后再试", c)
+		return
+	}
 	token, err := service.UserSvc.UserLogin(u.UserName, u.Password)
 	if err != nil {
+		if errors.Is(err, service.ErrLoginFailed) {
+			loginIPLimiter.Fail(ip)
+			loginUserLimiter.Fail(account)
+		}
 		dto.Failed(err.Error(), c)
 		return
 	}
+	loginIPLimiter.Reset(ip)
+	loginUserLimiter.Reset(account)
 	setAuthCookie(c, token)
 	dto.SuccessOnlyMsg("登录成功!!!", c)
 }

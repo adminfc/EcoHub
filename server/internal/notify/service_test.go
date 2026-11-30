@@ -567,13 +567,13 @@ func TestIsInQuietHours(t *testing.T) {
 	}
 
 	// 23:30 应该在免打扰时段内
-	night := time.Date(2026, 8, 11, 23, 30, 0, 0, time.Local)
+	night := time.Date(2026, 8, 11, 23, 30, 0, 0, quietHoursLocation)
 	if !isInQuietHours(qh, night) {
 		t.Fatal("23:30 should be in quiet hours [23:00-07:00]")
 	}
 
 	// 12:00 应该不在免打扰时段内
-	noon := time.Date(2026, 8, 11, 12, 0, 0, 0, time.Local)
+	noon := time.Date(2026, 8, 11, 12, 0, 0, 0, quietHoursLocation)
 	if isInQuietHours(qh, noon) {
 		t.Fatal("12:00 should not be in quiet hours [23:00-07:00]")
 	}

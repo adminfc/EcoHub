@@ -15,6 +15,7 @@ import (
 	"server/internal/infra/db"
 	"server/internal/infra/syslog"
 	"server/internal/notify"
+	"server/internal/repository"
 	"server/internal/router"
 	"server/internal/service"
 	"server/internal/spider"
@@ -95,6 +96,8 @@ func start() {
 	db.StartMysqlHealthCheck()
 
 	service.InitSvc.DefaultDataInit()
+	// 补扫上次未完成的采集站数据清理（切换主站 / 删除采集站后的后台分批删除），延迟执行避开启动高峰
+	time.AfterFunc(time.Minute, repository.ResumeSourceDataPurges)
 	access.StartCollector()
 	notify.EnsureBotPoller()
 

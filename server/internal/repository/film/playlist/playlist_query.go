@@ -11,9 +11,16 @@ import (
 )
 
 func GetMultiplePlayGroupsBySourcesAndKeys(sources []model.FilmSource, keys []string) map[string][]model.PlayLinkVo {
+	result, _ := LoadMultiplePlayGroupsBySourcesAndKeys(sources, keys)
+	return result
+}
+
+// LoadMultiplePlayGroupsBySourcesAndKeys 同 GetMultiplePlayGroupsBySourcesAndKeys，但查询失败时返回错误，
+// 便于调用方区分「确实没有附属线路」与「临时查询失败」，避免把不完整结果长时间缓存。
+func LoadMultiplePlayGroupsBySourcesAndKeys(sources []model.FilmSource, keys []string) (map[string][]model.PlayLinkVo, error) {
 	orderedKeys := shared.DropSharedMatchKeys(shared.UniqueKeys(keys))
 	if len(sources) == 0 || len(orderedKeys) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	sourceIDs := make([]string, 0, len(sources))
@@ -23,15 +30,15 @@ func GetMultiplePlayGroupsBySourcesAndKeys(sources []model.FilmSource, keys []st
 		}
 	}
 	if len(sourceIDs) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	playlistsBySourceKey, err := shared.LoadPlaylistsBySourceAndKeysTx(db.Mdb, sourceIDs, orderedKeys)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	if len(playlistsBySourceKey) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	result := make(map[string][]model.PlayLinkVo, len(sources))
@@ -41,7 +48,7 @@ func GetMultiplePlayGroupsBySourcesAndKeys(sources []model.FilmSource, keys []st
 			result[source.Id] = groups
 		}
 	}
-	return result
+	return result, nil
 }
 
 func getMultiplePlayGroupsByKeysTx(tx *gorm.DB, siteID, siteName string, keys []string) []model.PlayLinkVo {
